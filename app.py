@@ -8,13 +8,16 @@ import logging
 import json
 import datetime
 import re
+from zoneinfo import ZoneInfo
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 from slack_bolt import App
 from slack_bolt.adapter.aws_lambda import SlackRequestHandler
 from slack_sdk import WebClient
+from slack_sdk.errors import SlackApiError
 import gspread
-from oauth2client.service_account import ServiceAccountCredentials
+from gspread.exceptions import APIError, WorksheetNotFound
 
 # --- SETUP ---
 logger = logging.getLogger()
@@ -24,6 +27,15 @@ SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN")
 SLACK_SIGNING_SECRET = os.environ.get("SLACK_SIGNING_SECRET")
 TABLE_NAME = os.environ.get("DYNAMODB_TABLE")
 GOOGLE_SHEET_NAME = os.environ.get("GOOGLE_SHEET_NAME")
+TIMEZONE = ZoneInfo(os.environ.get("WARDEN_TIMEZONE", "America/Los_Angeles"))
+
+
+def local_now():
+    return datetime.datetime.now(TIMEZONE)
+
+
+def expires_in(days):
+    return int((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=days)).timestamp())
 
 dynamodb = boto3.resource('dynamodb')
 table = dynamodb.Table(TABLE_NAME)
@@ -55,13 +67,8 @@ EMOJI_MAP = {
 # --- DATABASE LAYER ---
 
 def get_config(key, default=None):
-    try:
-        resp = table.query(KeyConditionExpression=Key('pk').eq('CONFIG') & Key('sk').eq(key))
-        return resp['Items'][0]['value'] if resp['Items'] else default
-    except Exception as e:
-        logger.error(f"DB Read Error: {e}")
-        return default
-
+    item = table.get_item(Key={'pk': 'CONFIG', 'sk': key}, ConsistentRead=True).get('Item')
+    return item['value'] if item else default
 
 def set_config(key, value):
     table.put_item(Item={'pk': 'CONFIG', 'sk': key, 'value': str(value)})
@@ -76,106 +83,180 @@ def add_subgroup(id, name, channel, vp):
 
 
 def get_subgroups():
-    resp = table.query(KeyConditionExpression=Key('pk').eq('SUBGROUP'))
-    return resp['Items']
+    kwargs = {'KeyConditionExpression': Key('pk').eq('SUBGROUP'), 'ConsistentRead': True}
+    items = []
+    while True:
+        response = table.query(**kwargs)
+        items.extend(response['Items'])
+        if not response.get('LastEvaluatedKey'):
+            return items
+        kwargs['ExclusiveStartKey'] = response['LastEvaluatedKey']
 
 
 def get_subgroup_by_id(sk):
-    resp = table.query(KeyConditionExpression=Key('pk').eq('SUBGROUP') & Key('sk').eq(sk))
-    return resp['Items'][0] if resp['Items'] else None
+    return table.get_item(Key={'pk': 'SUBGROUP', 'sk': sk}, ConsistentRead=True).get('Item')
 
 
 def update_subgroup(sk, updates):
-    try:
-        item = get_subgroup_by_id(sk)
-        if not item: return
-        item.update(updates)
-        table.put_item(Item=item)
-    except Exception as e:
-        logger.error(f"Update SG Error: {e}")
+    names = {f'#k{i}': key for i, key in enumerate(updates)}
+    values = {f':v{i}': value for i, value in enumerate(updates.values())}
+    table.update_item(
+        Key={'pk': 'SUBGROUP', 'sk': sk},
+        UpdateExpression='SET ' + ', '.join(f'#k{i} = :v{i}' for i in range(len(updates))),
+        ExpressionAttributeNames=names, ExpressionAttributeValues=values,
+        ConditionExpression='attribute_exists(pk)',
+    )
 
+
+def toggle_subgroup(sk, field, default):
+    # Compare and swap so simultaneous clicks cannot lose a toggle.
+    for _ in range(5):
+        item = get_subgroup_by_id(sk)
+        if not item:
+            raise ValueError('Subgroup no longer exists')
+        current = item.get(field, default)
+        try:
+            table.update_item(
+                Key={'pk': 'SUBGROUP', 'sk': sk},
+                UpdateExpression='SET #field = :new',
+                ConditionExpression='attribute_exists(pk) AND (#field = :old OR attribute_not_exists(#field))',
+                ExpressionAttributeNames={'#field': field},
+                ExpressionAttributeValues={':old': current, ':new': 'false' if current == 'true' else 'true'},
+            )
+            return
+        except ClientError as error:
+            if error.response['Error']['Code'] != 'ConditionalCheckFailedException':
+                raise
+    raise RuntimeError('Subgroup changed repeatedly; please retry')
 
 def delete_subgroup(sk):
     table.delete_item(Key={'pk': 'SUBGROUP', 'sk': sk})
 
 
-def save_message_ref(ts, channel, subgroup_id, week_start):
-    ts_str = str(ts).strip()
+def save_message_ref(ts, channel, subgroup_id, week_start, active_days):
+    table.put_item(Item={
+        'pk': 'MSG', 'sk': f'{channel}:{ts}', 'channel': channel,
+        'subgroup_id': subgroup_id, 'week_start': str(week_start),
+        'active_days': active_days, 'expire': expires_in(14),
+    })
+
+
+def get_message_ref(ts, channel):
+    for key in (f'{channel}:{ts}', str(ts)):
+        item = table.get_item(Key={'pk': 'MSG', 'sk': key}, ConsistentRead=True).get('Item')
+        if item and item.get('channel') == channel:
+            if item.get('expire', 0) > datetime.datetime.now(datetime.timezone.utc).timestamp():
+                return item
+    return None
+
+
+def claim_effect(event_id, effect):
+    # Claim before external writes. An ambiguous network failure must not cause
+    # a duplicate append or notification on a Slack/Lambda retry.
     try:
-        expire_ts = int((datetime.datetime.now() + datetime.timedelta(days=14)).timestamp())
-        table.put_item(Item={
-            'pk': 'MSG', 'sk': ts_str, 'channel': str(channel).strip(),
-            'subgroup_id': str(subgroup_id).strip(), 'week_start': str(week_start), 'expire': expire_ts
-        })
+        table.put_item(
+            Item={'pk': 'EFFECT', 'sk': f'{event_id}:{effect}', 'expire': expires_in(14), 'status': 'claimed'},
+            ConditionExpression='attribute_not_exists(pk)',
+        )
         return True
-    except Exception as e:
-        logger.error(f"DB Write Error: {e}")
+    except ClientError as error:
+        if error.response['Error']['Code'] == 'ConditionalCheckFailedException':
+            return False
+        raise
+
+
+def finish_effect(event_id, effect, status):
+    table.update_item(Key={'pk': 'EFFECT', 'sk': f'{event_id}:{effect}'},
+                      UpdateExpression='SET #status = :status',
+                      ExpressionAttributeNames={'#status': 'status'},
+                      ExpressionAttributeValues={':status': status})
+
+
+def effect_status(event_id, effect):
+    item = table.get_item(Key={'pk': 'EFFECT', 'sk': f'{event_id}:{effect}'},
+                          ConsistentRead=True).get('Item')
+    return item.get('status') if item else None
+
+
+def run_once(event_id, effect, operation):
+    if not claim_effect(event_id, effect):
         return False
-
-
-def get_message_ref(ts):
-    ts_str = str(ts).strip()
-    resp = table.query(KeyConditionExpression=Key('pk').eq('MSG') & Key('sk').eq(ts_str))
-    return resp['Items'][0] if resp.get('Items') else None
+    try:
+        operation()
+    except Exception as error:
+        # A rate-limit response explicitly rejects the request, so it is safe
+        # to retry. Other failures may occur after the service applied it.
+        if isinstance(error, (SlackApiError, APIError)) and error.response.status_code == 429:
+            table.delete_item(Key={'pk': 'EFFECT', 'sk': f'{event_id}:{effect}'})
+            raise
+        finish_effect(event_id, effect, 'failed')
+        logger.error('External effect failed: %s %s (%s); reconcile before replaying',
+                     event_id, effect, type(error).__name__)
+        raise
+    finish_effect(event_id, effect, 'completed')
+    return True
 
 
 # --- GOOGLE SHEETS LAYER ---
-def update_sheet(user, uid, day, sg_name, action):
-    if not os.path.exists("service_account.json"): return
+def get_workbook():
+    secret_id = os.environ.get('GOOGLE_SERVICE_ACCOUNT_SECRET_ID')
+    if secret_id:
+        secret = boto3.client('secretsmanager').get_secret_value(SecretId=secret_id)
+        client = gspread.service_account_from_dict(json.loads(secret['SecretString']))
+    elif not os.environ.get('AWS_LAMBDA_FUNCTION_NAME'):
+        client = gspread.service_account(filename='service_account.json')
+    else:
+        raise RuntimeError('Google service account secret is not configured')
+    return client.open(GOOGLE_SHEET_NAME)
+
+
+def update_sheet(user, uid, day, sg_name, action, event_id):
+    if effect_status(event_id, 'sheet'):
+        return False
+    wb = get_workbook()
+    safe_name = re.sub(r'[\\/*?:\[\]]', '_', str(sg_name))[:100]
     try:
-        scope = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
-        creds = ServiceAccountCredentials.from_json_keyfile_name("service_account.json", scope)
-        client = gspread.authorize(creds)
-        wb = client.open(GOOGLE_SHEET_NAME)
-        safe_name = re.sub(r'[\\/*?:\[\]]', '_', str(sg_name))[:100]
-
+        sheet = wb.worksheet(safe_name)
+    except WorksheetNotFound:
         try:
+            sheet = wb.add_worksheet(title=safe_name, rows=1000, cols=10)
+        except APIError:
+            # Another invocation may have created the worksheet concurrently.
             sheet = wb.worksheet(safe_name)
-        except gspread.WorksheetNotFound:
-            sheet = wb.add_worksheet(title=safe_name, rows="1000", cols="10")
-            sheet.append_row(["Timestamp", "Action", "Day", "User"])
-
-        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        sheet.append_row([timestamp, action.upper(), day, f"{user} ({uid})"])
-    except Exception as e:
-        if "200" in str(e): return
-        logger.error(f"Sheet Error: {e}")
-
+    # Idempotent header write, including worksheets created by earlier versions.
+    if not sheet.row_values(1):
+        sheet.update(range_name='A1:D1', values=[['Timestamp', 'Action', 'Day', 'User']])
+    timestamp = local_now().strftime('%Y-%m-%d %H:%M:%S')
+    return run_once(event_id, 'sheet', lambda: sheet.append_row(
+        [timestamp, action.upper(), day, f'{user} ({uid})']))
 
 # --- BUSINESS LOGIC ---
 
 def get_active_days(sg_item=None):
-    days = []
-    if sg_item and sg_item.get('days_cfg', 'GLOBAL') != 'GLOBAL':
-        days = json.loads(sg_item['days_cfg'])
-    elif get_config("global_days", "NONE") != "NONE":
-        days = json.loads(get_config("global_days"))
-    else:
-        days = FALLBACK_DAYS
-
-    days.sort(key=lambda d: DAY_ORDER.index(d) if d in DAY_ORDER else 99)
-    return days
+    configured = sg_item.get('days_cfg', 'GLOBAL') if sg_item else 'GLOBAL'
+    if configured == 'GLOBAL':
+        configured = get_config('global_days', 'NONE')
+    days = FALLBACK_DAYS if configured == 'NONE' else json.loads(configured)
+    return [day for day in DAY_ORDER if day in days]
 
 
-def get_next_week_start():
-    today = datetime.date.today()
-    days_ahead = 7 - today.weekday()
-    if days_ahead <= 0: days_ahead += 7
-    return today + datetime.timedelta(days=days_ahead)
+def get_next_week_start(today=None):
+    today = today or local_now().date()
+    return today + datetime.timedelta(days=7 - today.weekday())
 
-
-def send_schedule_post(client, force=False, target_sg_id=None):
+def send_schedule_post(client, force=False, target_sg_id=None, job_id=None):
+    today = local_now().date()
     if not force and not target_sg_id:
         if get_config("build_season_active", "false") != "true":
             return "Skipped (Inactive)"
 
-        today_str = datetime.date.today().strftime("%Y-%m-%d")
+        today_str = today.isoformat()
         skip_list = json.loads(get_config("skip_dates", "[]"))
         if today_str in skip_list:
             return "Skipped (Holiday)"
 
         target_day = get_config("post_day", DEFAULT_POST_DAY)
-        if datetime.datetime.now().strftime("%A") != target_day:
+        if today.strftime("%A") != target_day:
             return f"Skipped (Not {target_day})"
 
     sgs = get_subgroups()
@@ -184,17 +265,15 @@ def send_schedule_post(client, force=False, target_sg_id=None):
 
     if not sgs: return "No Subgroups"
 
-    next_monday = get_next_week_start()
+    next_monday = get_next_week_start(today)
     start_str = next_monday.strftime("%Y-%m-%d")
     global_template = get_config("msg_template", DEFAULT_MSG_TEMPLATE)
 
     count = 0
+    failures = 0
     for sg in sgs:
-        if not force:
-            if sg.get('active', 'true') != 'true': continue
-            if sg.get('skip_next', 'false') == 'true':
-                update_subgroup(sg['sk'], {'skip_next': 'false'})
-                continue
+        if not force and sg.get('active', 'true') != 'true':
+            continue
 
         custom = sg.get('custom_msg', 'NONE')
         template = custom if custom != 'NONE' else global_template
@@ -203,79 +282,104 @@ def send_schedule_post(client, force=False, target_sg_id=None):
         if sg.get('ping', 'false') == 'true':
             msg_text = f"<!channel> {msg_text}"
 
+        active_days = get_active_days(sg)
+        effect_id = job_id or f'schedule:{start_str}'
+        effect = f'post:{sg["sk"]}'
+        if (not force or job_id) and not claim_effect(effect_id, effect):
+            status = effect_status(effect_id, effect)
+            count += status == 'completed'
+            failures += status in ('failed', 'claimed')
+            continue
         try:
+            if not force and sg.get('skip_next', 'false') == 'true':
+                update_subgroup(sg['sk'], {'skip_next': 'false'})
+                finish_effect(effect_id, effect, 'skipped')
+                continue
             resp = client.chat_postMessage(channel=sg['channel'], text=msg_text)
-            save_message_ref(resp['ts'], sg['channel'], sg['sk'], start_str)
-
-            active_days = get_active_days(sg)
-            for day in active_days:
-                emo = EMOJI_MAP.get(day)
-                if emo:
-                    try:
-                        client.reactions_add(channel=sg['channel'], timestamp=resp['ts'], name=emo)
-                    except:
-                        pass
+            try:
+                save_message_ref(resp['ts'], sg['channel'], sg['sk'], start_str, active_days)
+            except Exception:
+                # Avoid leaving a visible signup that the bot cannot track.
+                try:
+                    client.chat_delete(channel=sg['channel'], ts=resp['ts'])
+                except Exception as cleanup_error:
+                    logger.error('Untracked signup needs cleanup for subgroup %s: %s',
+                                 sg['sk'], type(cleanup_error).__name__)
+                raise
             count += 1
-        except Exception as e:
-            logger.error(f"Post failed for {sg.get('name')}: {e}")
+            for day in active_days:
+                try:
+                    client.reactions_add(channel=sg['channel'], timestamp=resp['ts'], name=EMOJI_MAP[day])
+                except Exception as error:
+                    failures += 1
+                    logger.warning('Could not seed %s reaction for subgroup %s: %s', day, sg['sk'], type(error).__name__)
+            if not force or job_id:
+                finish_effect(effect_id, effect, 'completed')
+        except Exception as error:
+            failures += 1
+            if not force or job_id:
+                finish_effect(effect_id, effect, 'failed')
+            logger.error('Post failed for subgroup %s: %s', sg['sk'], type(error).__name__)
 
-    return f"Posted to {count} subgroups"
-
+    return f'Posted to {count} subgroups ({failures} errors)'
 
 # --- EVENT HANDLERS ---
-@app.event("reaction_added")
-def handle_reaction_added(event, client):
-    user_id = event['user']
-    try:
-        if user_id == client.auth_test()['user_id']: return
-    except:
-        pass
-    if event['reaction'] == 'white_check_mark': return
-    msg_ref = get_message_ref(event['item']['ts'])
-    if not msg_ref: return
+def enqueue_work(payload):
+    response = boto3.client('lambda').invoke(
+        FunctionName=os.environ['WARDEN_WORKER_NAME'], InvocationType='Event',
+        Payload=json.dumps(payload).encode('utf-8'),
+    )
+    if response['StatusCode'] != 202:
+        raise RuntimeError('Worker invocation was not accepted')
+
+
+@app.event('reaction_added')
+@app.event('reaction_removed')
+def queue_reaction(body, event, context, ack):
+    if event.get('user') == context.bot_user_id:
+        ack()
+        return
+    item = event.get('item', {})
+    if item.get('type') == 'message' and event.get('reaction') in EMOJI_MAP.values():
+        enqueue_work({'kind': 'reaction', 'event_id': body['event_id'], 'event': event})
+    ack()
+
+
+def process_reaction(event, event_id, client):
+    item = event.get('item', {})
+    if item.get('type') != 'message' or not item.get('channel') or not item.get('ts'):
+        return
+    day_name = next((day for day, emoji in EMOJI_MAP.items() if emoji == event.get('reaction')), None)
+    if not day_name:
+        return
+    msg_ref = get_message_ref(item['ts'], item['channel'])
+    if not msg_ref:
+        return
     sg = get_subgroup_by_id(msg_ref['subgroup_id'])
-    if not sg: return
-    day_name = next((d for d, e in EMOJI_MAP.items() if e == event['reaction']), None)
-    if day_name:
-        u_info = client.users_info(user=user_id)
-        update_sheet(u_info['user']['real_name'], user_id, f"{msg_ref['week_start']} ({day_name})", sg['name'],
-                     "signup")
-
-
-@app.event("reaction_removed")
-def handle_reaction_removed(event, client):
+    if not sg:
+        return
+    days = msg_ref.get('active_days')
+    if day_name not in (days if days is not None else get_active_days(sg)):
+        return
+    week_start = datetime.date.fromisoformat(msg_ref['week_start'])
+    shift_date = week_start + datetime.timedelta(days=DAY_ORDER.index(day_name))
     user_id = event['user']
+    user = client.users_info(user=user_id)['user']
+    user_name = user.get('real_name') or user.get('name') or user_id
+    action = 'cancel' if event['type'] == 'reaction_removed' else 'signup'
     try:
-        if user_id == client.auth_test()['user_id']: return
-    except:
-        pass
-    msg_ref = get_message_ref(event['item']['ts'])
-    if not msg_ref: return
-    sg = get_subgroup_by_id(msg_ref['subgroup_id'])
-    if not sg: return
-    day_name = next((d for d, e in EMOJI_MAP.items() if e == event['reaction']), None)
-    if not day_name: return
-
-    week_start = datetime.datetime.strptime(msg_ref['week_start'], "%Y-%m-%d").date()
-    days_offset = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].index(day_name)
-    shift_date = week_start + datetime.timedelta(days=days_offset)
-
-    def_time = "10:00" if day_name in ["Saturday", "Sunday"] else "17:00"
-    h, m = map(int, def_time.split(":"))
-    shift_start = datetime.datetime.combine(shift_date, datetime.time(h, m))
-    u_info = client.users_info(user=user_id)
-    u_name = u_info['user']['real_name']
-
-    update_sheet(u_name, user_id, f"{shift_date} ({day_name})", sg['name'], "cancel")
-
-    if (shift_start - datetime.datetime.now()) < datetime.timedelta(hours=24):
-        if sg.get('vp'):
-            alert = f":warning: *Attendance Alert*\n*{u_name}* removed their signup for *{day_name}* ({shift_date}) less than 24h before start."
-            try:
-                client.chat_postMessage(channel=sg['vp'], text=alert)
-            except:
-                pass
-
+        update_sheet(user_name, user_id, f'{shift_date} ({day_name})', sg['name'], action, event_id)
+    finally:
+        # An unavailable spreadsheet must not suppress a time-sensitive alert.
+        if action == 'cancel' and sg.get('vp'):
+            shift_hour = 10 if day_name in ('Saturday', 'Sunday') else 17
+            shift_start = datetime.datetime.combine(shift_date, datetime.time(shift_hour), TIMEZONE)
+            event_time = datetime.datetime.fromtimestamp(float(event['event_ts']), datetime.timezone.utc)
+            until_shift = shift_start.astimezone(datetime.timezone.utc) - event_time
+            if datetime.timedelta(0) < until_shift < datetime.timedelta(hours=24):
+                alert = (f':warning: *Attendance Alert*\n*{user_name}* removed their signup for '
+                         f'*{day_name}* ({shift_date}) less than 24h before start.')
+                run_once(event_id, 'alert', lambda: client.chat_postMessage(channel=sg['vp'], text=alert))
 
 # --- UI LOGIC ---
 
@@ -283,7 +387,8 @@ def consolidate_dates(dates):
     if not dates: return []
     try:
         sorted_dates = sorted([datetime.datetime.strptime(d, "%Y-%m-%d") for d in dates])
-    except:
+    except (TypeError, ValueError):
+        logger.warning('Invalid dates in holiday configuration')
         return []
 
     if not sorted_dates: return []
@@ -450,7 +555,8 @@ def cmd_conf(ack, body, client):
         if not (user_info["user"]["is_admin"] or user_info["user"]["is_owner"]):
             client.chat_postEphemeral(channel=body['channel_id'], user=user_id, text=":no_entry: Admins only.")
             return
-    except:
+    except Exception as error:
+        logger.warning('Could not verify Slack admin role: %s', type(error).__name__)
         return
     client.views_open(trigger_id=body["trigger_id"],
                       view={"type": "modal", "callback_id": "main", "title": {"type": "plain_text", "text": "Jeff"},
@@ -467,15 +573,17 @@ def act_toggle(ack, body, client):
                               "blocks": build_main_menu()})
 
 
-@app.action("force_post")
-def act_force(ack, body, client):
+@app.action('force_post')
+@app.action('sg_force_post')
+@app.action('test_conn')
+def queue_admin_work(ack, body):
+    action = body['actions'][0]
+    view = body['view']
+    enqueue_work({
+        'kind': action['action_id'], 'job_id': f'{view["id"]}:{action["action_ts"]}',
+        'view_id': view['id'], 'view_hash': view.get('hash'), 'subgroup_id': action.get('value'),
+    })
     ack()
-    result = send_schedule_post(client, force=True)
-    client.views_push(trigger_id=body["trigger_id"],
-                      view={"type": "modal", "title": {"type": "plain_text", "text": "Result"}, "blocks": [
-                          {"type": "section",
-                           "text": {"type": "mrkdwn", "text": f"✅ *Action Completed*\nResult: {result}"}}]})
-
 
 @app.action("list_sg_btn")
 def act_list(ack, body, client):
@@ -533,8 +641,7 @@ def refresh_sg_detail(client, view_id, sg_id):
 def act_sg_toggle_active(ack, body, client):
     ack()
     sg_id = body['actions'][0]['value']
-    curr = get_subgroup_by_id(sg_id).get('active', 'true')
-    update_subgroup(sg_id, {'active': 'false' if curr == 'true' else 'true'})
+    toggle_subgroup(sg_id, 'active', 'true')
     refresh_sg_detail(client, body['view']['id'], sg_id)
 
 
@@ -542,8 +649,7 @@ def act_sg_toggle_active(ack, body, client):
 def act_sg_toggle_ping(ack, body, client):
     ack()
     sg_id = body['actions'][0]['value']
-    curr = get_subgroup_by_id(sg_id).get('ping', 'false')
-    update_subgroup(sg_id, {'ping': 'false' if curr == 'true' else 'true'})
+    toggle_subgroup(sg_id, 'ping', 'false')
     refresh_sg_detail(client, body['view']['id'], sg_id)
 
 
@@ -551,20 +657,10 @@ def act_sg_toggle_ping(ack, body, client):
 def act_sg_toggle_skip(ack, body, client):
     ack()
     sg_id = body['actions'][0]['value']
-    curr = get_subgroup_by_id(sg_id).get('skip_next', 'false')
-    update_subgroup(sg_id, {'skip_next': 'false' if curr == 'true' else 'true'})
+    toggle_subgroup(sg_id, 'skip_next', 'false')
     refresh_sg_detail(client, body['view']['id'], sg_id)
 
 
-@app.action("sg_force_post")
-def act_sg_force(ack, body, client):
-    ack()
-    sg_id = body['actions'][0]['value']
-    result = send_schedule_post(client, force=True, target_sg_id=sg_id)
-    client.views_update(view_id=body['view']['id'],
-                        view={"type": "modal", "title": {"type": "plain_text", "text": "Result"}, "blocks": [
-                            {"type": "section",
-                             "text": {"type": "mrkdwn", "text": f"✅ *Action Completed*\nResult: {result}"}}]})
 
 
 # --- EDIT MSG ---
@@ -606,16 +702,11 @@ def act_sg_edit_days(ack, body, client):
     ack()
     sg_id = body['actions'][0]['value']
     sg = get_subgroup_by_id(sg_id)
-    curr = sg.get('days_cfg', 'GLOBAL')
-
     opts = []
     for d in DAY_ORDER:
         opts.append({"text": {"type": "plain_text", "text": d}, "value": d})
 
-    initials = []
-    if curr != 'GLOBAL':
-        saved_list = json.loads(curr)
-        initials = [o for o in opts if o['value'] in saved_list]
+    initials = [o for o in opts if o['value'] in get_active_days(sg)]
 
     client.views_update(view_id=body['view']['id'], view={
         "type": "modal", "callback_id": "save_sg_days", "title": {"type": "plain_text", "text": "Edit Days"},
@@ -666,7 +757,6 @@ def act_cancel_edit(ack, body, client):
 
 @app.action("del_sg")
 def act_del(ack, body, client):
-    ack()
     delete_subgroup(body['actions'][0]['value'])
     act_list(ack, body, client)
 
@@ -704,7 +794,6 @@ def act_settings(ack, body, client):
     curr_day = get_config("post_day", DEFAULT_POST_DAY)
     curr_msg = get_config("msg_template", DEFAULT_MSG_TEMPLATE)
 
-    global_days = get_active_days()
     saved_global = get_config("global_days", "NONE")
 
     day_opts = [{"text": {"type": "plain_text", "text": d}, "value": d} for d in DAY_ORDER]
@@ -850,8 +939,8 @@ def act_range(ack, body, client):
 def view_save_range(ack, view):
     s = view['state']['values']['s']['i']['selected_date']
     e = view['state']['values']['e']['i']['selected_date']
-    if not s or not e:
-        ack()
+    if not s or not e or s > e:
+        ack(response_action='errors', errors={'e': 'Choose an end date on or after the start date.'})
         return
 
     start = datetime.datetime.strptime(s, "%Y-%m-%d")
@@ -873,14 +962,37 @@ def view_save_range(ack, view):
     })
 
 
-@app.action("test_conn")
-def act_test(ack, body, client):
-    ack()
-    msg = "✅ Connection Successful" if os.path.exists("service_account.json") else "❌ Missing JSON Key"
-    client.views_push(trigger_id=body["trigger_id"],
-                      view={"type": "modal", "title": {"type": "plain_text", "text": "Test"},
-                            "blocks": [{"type": "section", "text": {"type": "plain_text", "text": msg}}]})
-
+def worker(event, context):
+    client = WebClient(token=SLACK_BOT_TOKEN)
+    kind = event['kind']
+    if kind == 'reaction':
+        process_reaction(event['event'], event['event_id'], client)
+        return
+    if kind == 'test_conn':
+        try:
+            get_workbook().worksheets()
+            result = 'Google Sheets connection successful.'
+        except Exception as error:
+            logger.error('Google Sheets connection failed: %s', type(error).__name__)
+            result = 'Google Sheets connection failed. Check the configured secret and spreadsheet access.'
+    elif kind in ('force_post', 'sg_force_post'):
+        result = send_schedule_post(client, force=True,
+                                    target_sg_id=event['subgroup_id'] if kind == 'sg_force_post' else None,
+                                    job_id=event['job_id'])
+    else:
+        raise ValueError('Unknown worker operation')
+    back = {'type': 'button', 'text': {'type': 'plain_text', 'text': 'Back to Main'}, 'action_id': 'back_to_main'}
+    if kind == 'sg_force_post':
+        back.update(text={'type': 'plain_text', 'text': 'Back to Group'},
+                    action_id='cancel_edit_msg', value=event['subgroup_id'])
+    kwargs = {'view_id': event['view_id'], 'view': {
+        'type': 'modal', 'title': {'type': 'plain_text', 'text': 'Result'},
+        'blocks': [{'type': 'section', 'text': {'type': 'plain_text', 'text': result}},
+                   {'type': 'actions', 'elements': [back]}],
+    }}
+    if event.get('view_hash'):
+        kwargs['hash'] = event['view_hash']
+    client.views_update(**kwargs)
 
 # --- LAMBDA HANDLERS ---
 def handler(event, context):
