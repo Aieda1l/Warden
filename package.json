@@ -1,0 +1,8 @@
+{
+  "devDependencies": {
+    "serverless-python-requirements": "^6.1.2"
+  },
+  "dependencies": {
+    "serverless": "^4.28.0"
+  }
+}

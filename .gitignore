@@ -1,0 +1,14 @@
+.idea/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+.serverless/
+.requirements/
+.requirements.zip
+.env
+.env.*
+!.env.example
+service_account.json
