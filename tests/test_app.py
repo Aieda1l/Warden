@@ -4,7 +4,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from botocore.exceptions import ClientError
+from slack_bolt.request import BoltRequest
 from slack_sdk.errors import SlackApiError
+from slack_sdk.web import SlackResponse, WebClient
 
 
 # Import the actual Bolt application without contacting Slack or AWS.
@@ -12,9 +14,11 @@ with patch.dict(os.environ, {
     'SLACK_BOT_TOKEN': 'xoxb-test', 'SLACK_SIGNING_SECRET': 'test',
     'DYNAMODB_TABLE': 'test', 'GOOGLE_SHEET_NAME': 'test',
     'WARDEN_WORKER_NAME': 'test-worker', 'WARDEN_TIMEZONE': 'America/Los_Angeles',
-}), patch('boto3.resource'), patch('slack_sdk.WebClient.auth_test', return_value={
-    'ok': True, 'user_id': 'BOT', 'bot_id': 'B1', 'team_id': 'T1',
-}):
+}), patch('boto3.resource'), patch('slack_sdk.WebClient.auth_test', return_value=SlackResponse(
+    client=WebClient(token='xoxb-test'), http_verb='POST', api_url='https://slack.com/api/auth.test',
+    req_args={}, data={'ok': True, 'user_id': 'BOT', 'bot_id': 'B1', 'team_id': 'T1'},
+    headers={}, status_code=200,
+)):
     import app as warden
 
 
@@ -129,6 +133,17 @@ class PersistenceTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_bolt_dispatches_both_reaction_events(self):
+        for kind in ('reaction_added', 'reaction_removed'):
+            with self.subTest(kind=kind), patch.object(warden, 'enqueue_work') as queue:
+                event = {'type': kind, 'user': 'U1', 'reaction': 'tuesday',
+                         'item': {'type': 'message', 'channel': 'C1', 'ts': '123.45'},
+                         'event_ts': '123.46'}
+                body = {'type': 'event_callback', 'event_id': 'E1', 'team_id': 'T1', 'event': event}
+                response = warden.app.dispatch(BoltRequest(body=body, mode='socket_mode'))
+                self.assertEqual(response.status, 200)
+                queue.assert_called_once_with({'kind': 'reaction', 'event_id': 'E1', 'event': event})
+
     def test_reversed_holiday_range(self):
         view = {'state': {'values': {'s': {'i': {'selected_date': '2026-12-02'}},
                                      'e': {'i': {'selected_date': '2026-12-01'}}}}}
