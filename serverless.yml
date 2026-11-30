@@ -9,6 +9,9 @@ provider:
     SLACK_BOT_TOKEN: ${env:SLACK_BOT_TOKEN}
     SLACK_SIGNING_SECRET: ${env:SLACK_SIGNING_SECRET}
     GOOGLE_SHEET_NAME: "ESC Attendance"
+    GOOGLE_SERVICE_ACCOUNT_SECRET_ID: ${self:service}/${sls:stage}/google-service-account
+    WARDEN_TIMEZONE: ${param:timezone, 'America/Los_Angeles'}
+    WARDEN_WORKER_NAME: ${self:service}-${sls:stage}-worker
     DYNAMODB_TABLE: ${self:service}-data-${sls:stage}
   iam:
     role:
@@ -22,6 +25,22 @@ provider:
             - dynamodb:UpdateItem
             - dynamodb:DeleteItem
           Resource: "arn:aws:dynamodb:${aws:region}:*:table/${self:provider.environment.DYNAMODB_TABLE}"
+        - Effect: Allow
+          Action: secretsmanager:GetSecretValue
+          Resource:
+            Fn::Join:
+              - ''
+              - - 'arn:aws:secretsmanager:${aws:region}:'
+                - Ref: AWS::AccountId
+                - ':secret:${self:provider.environment.GOOGLE_SERVICE_ACCOUNT_SECRET_ID}-??????'
+        - Effect: Allow
+          Action: lambda:InvokeFunction
+          Resource:
+            Fn::Join:
+              - ''
+              - - 'arn:aws:lambda:${aws:region}:'
+                - Ref: AWS::AccountId
+                - ':function:${self:provider.environment.WARDEN_WORKER_NAME}'
 
 package:
   patterns:
@@ -31,6 +50,10 @@ package:
     - '!__pycache__/**'
     - '!.serverless/**'
     - '!.git/**'
+    - '!.idea/**'
+    - '!service_account.json'
+    - '!.env*'
+    - '!tests/**'
 
 functions:
   app:
@@ -41,9 +64,13 @@ functions:
           method: post
   daily_check:
     handler: app.scheduled_manager
+    timeout: 120
     events:
-      # Runs every day at 08:00 UTC (Adjust as needed)
+      # Runs at midnight or 1 AM Pacific, depending on daylight saving time.
       - schedule: cron(0 8 * * ? *)
+  worker:
+    handler: app.worker
+    timeout: 120
 
 resources:
   Resources:
@@ -62,12 +89,15 @@ resources:
           - AttributeName: sk
             KeyType: RANGE
         BillingMode: PAY_PER_REQUEST
+        TimeToLiveSpecification:
+          AttributeName: expire
+          Enabled: true
 
 plugins:
   - serverless-python-requirements
 
 custom:
   pythonRequirements:
-    dockerizePip: false
+    dockerizePip: non-linux
     slim: true
     zip: true
